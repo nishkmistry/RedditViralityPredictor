@@ -4,6 +4,10 @@ import numpy as np
 import seaborn as sns
 import matplotlib.pyplot as plt
 from wordcloud import WordCloud, STOPWORDS
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
 import warnings
 
 warnings.filterwarnings("ignore")
@@ -406,8 +410,51 @@ st.markdown("---")
 # ─────────────────────────────────────────────
 st.subheader("🚀 Will Your Post Go Viral?")
 st.markdown(
-    "Enter a post title and see how it compares to viral posts on r/technology."
+    "Enter a post title and the trained Logistic Regression model "
+    "(the best model from the virality analysis) will estimate its viral probability."
 )
+
+
+@st.cache_resource
+def train_virality_model():
+    # replicates Notebooks/Virality.ipynb exactly: same split, scaler and model
+    fm = pd.read_csv("data/feature_matrix.csv")
+    X = fm.drop(columns=["viral"])
+    y = fm["viral"]
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train)
+    X_test_scaled = scaler.transform(X_test)
+    model = LogisticRegression(max_iter=1000, random_state=9229)
+    model.fit(X_train_scaled, y_train)
+    roc_auc = roc_auc_score(y_test, model.predict_proba(X_test_scaled)[:, 1])
+    return model, scaler, X.columns.tolist(), roc_auc
+
+
+@st.cache_resource
+def load_sentiment_model():
+    # same model used in Notebooks/Sentiment_analysis.ipynb
+    from transformers import pipeline
+
+    return pipeline(
+        "sentiment-analysis",
+        model="cardiffnlp/twitter-roberta-base-sentiment-latest",
+        truncation=True,
+        max_length=512,
+    )
+
+
+@st.cache_resource
+def load_ner_model():
+    # same model used in Notebooks/nlp_features.ipynb
+    import spacy
+
+    return spacy.load("en_core_web_sm")
+
+
+model, scaler, feature_cols, model_roc_auc = train_virality_model()
 
 user_title = st.text_input(
     "Enter your post title:",
@@ -419,98 +466,105 @@ post_day = st.selectbox(
     "What day will you post?",
     ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
 )
-post_flair = st.selectbox(
-    "Select a flair:", sorted(df["topic_label"].unique().tolist())
+post_topic = st.selectbox(
+    "Select a topic:", sorted(df["topic_label"].unique().tolist())
 )
+flair_options = sorted(c[len("flair_"):] for c in feature_cols if c.startswith("flair_"))
+post_flair = st.selectbox("Select a flair:", flair_options)
 
 if st.button("Predict Virality 🔮"):
     if user_title.strip() == "":
         st.warning("Please enter a post title first.")
     else:
-        # simple rule-based scoring
-        score = 0
-        reasons = []
+        # sentiment — same pipeline as the notebooks
+        with st.spinner("Analyzing sentiment (first run downloads the model)..."):
+            try:
+                sent_result = load_sentiment_model()(user_title[:512])[0]
+                sentiment_label = sent_result["label"].lower()
+                sentiment_conf = round(sent_result["score"], 4)
+            except Exception:
+                st.info("Sentiment model unavailable — assuming neutral sentiment.")
+                sentiment_label, sentiment_conf = "neutral", 0.0
 
-        # title length — longer titles do better
-        title_len = len(user_title)
-        if title_len > 80:
-            score += 2
-            reasons.append("✅ Long title — performs well on r/technology")
-        elif title_len > 50:
-            score += 1
-            reasons.append("⚠️ Medium length title — could be longer")
-        else:
-            reasons.append("❌ Short title — viral posts tend to be more descriptive")
+        # named entities — same pipeline as the notebooks
+        try:
+            doc = load_ner_model()(user_title)
+            orgs = [e.text.strip() for e in doc.ents if e.label_ == "ORG"]
+            persons = [e.text.strip() for e in doc.ents if e.label_ == "PERSON"]
+        except Exception:
+            st.info("spaCy model unavailable — skipping entity features.")
+            orgs, persons = [], []
 
-        # question mark — questions engage
-        if "?" in user_title:
-            score += 1
-            reasons.append("✅ Question format — drives engagement")
+        # topic dummy + confidence taken from posts with the selected topic label
+        topic_posts = df[df["topic_label"] == post_topic]
+        dominant_topic = int(topic_posts["dominant_topic"].mode()[0])
+        topic_confidence = float(topic_posts["topic_confidence"].median())
 
-        # numbers — specificity helps
-        if any(char.isdigit() for char in user_title):
-            score += 1
-            reasons.append("✅ Contains numbers — specific claims perform better")
+        day_of_week = [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ].index(post_day)
 
-        # peak hour
-        if 14 <= post_hour <= 20:
-            score += 2
-            reasons.append("✅ Posting during peak hours (14:00-20:00 UTC)")
-        else:
-            reasons.append("⚠️ Off-peak hour — consider posting between 14:00-20:00 UTC")
+        sentiment_map = {"positive": 1, "neutral": 0, "negative": -1}
+        features = {
+            "sentiment_numeric": sentiment_map.get(sentiment_label, 0),
+            "confidence": sentiment_conf,
+            "title_length": len(user_title),
+            "title_word_count": len(user_title.split()),
+            "title_has_number": int(any(c.isdigit() for c in user_title)),
+            "title_has_question": int("?" in user_title),
+            "title_has_exclaim": int("!" in user_title),
+            "has_comments_text": 0,  # a new post has no comments yet
+            "hour": post_hour,
+            "day_of_week": day_of_week,
+            "is_weekend": int(day_of_week >= 5),
+            "is_peak_hour": int(8 <= post_hour <= 22),
+            "topic_confidence": topic_confidence,
+            f"topic_{dominant_topic}": 1,
+            "has_org_mention": int(len(orgs) > 0),
+            "org_mention_count": len(orgs),
+            "has_person_mention": int(len(persons) > 0),
+            f"flair_{post_flair}": 1,
+        }
 
-        # weekend
-        if post_day in ["Saturday", "Sunday"]:
-            score += 1
-            reasons.append("✅ Weekend post — slightly higher viral rate (27.3%)")
-        else:
-            reasons.append("⚠️ Weekday post — viral rate slightly lower (24.4%)")
-
-        # keywords that appear in viral posts
-        viral_keywords = [
-            "google",
-            "apple",
-            "ai",
-            "privacy",
-            "government",
-            "ban",
-            "data",
-            "billion",
-            "facebook",
-            "net neutrality",
-            "security",
-            "hack",
-            "leak",
-            "fcc",
-            "law",
-        ]
-        matched = [kw for kw in viral_keywords if kw.lower() in user_title.lower()]
-        if matched:
-            score += 2
-            reasons.append(f"✅ Contains viral keywords: {', '.join(matched)}")
-        else:
-            reasons.append("⚠️ No strong viral keywords detected")
-
-        # max score is 9
-        max_score = 9
-        pct = round((score / max_score) * 100)
+        row = pd.DataFrame([features]).reindex(columns=feature_cols, fill_value=0)
+        row_scaled = scaler.transform(row)
+        viral_prob = model.predict_proba(row_scaled)[0, 1]
+        pct = round(viral_prob * 100)
 
         st.markdown("---")
 
-        # result
-        if pct >= 70:
-            st.success(f"🔥 High viral potential — {pct}% score")
-        elif pct >= 45:
-            st.warning(f"⚡ Moderate viral potential — {pct}% score")
+        if pct >= 50:
+            st.success(f"🔥 High viral potential — {pct}% predicted probability")
+        elif pct >= 25:
+            st.warning(f"⚡ Moderate viral potential — {pct}% predicted probability")
         else:
-            st.error(f"📉 Low viral potential — {pct}% score")
+            st.error(f"📉 Low viral potential — {pct}% predicted probability")
 
-        st.markdown("**What's working and what's not:**")
-        for reason in reasons:
-            st.markdown(reason)
+        st.markdown("**What the model saw:**")
+        st.markdown(f"- Detected sentiment: **{sentiment_label}** ({sentiment_conf:.0%} confidence)")
+        if orgs:
+            st.markdown(f"- Organizations mentioned: {', '.join(orgs)}")
+        if persons:
+            st.markdown(f"- People mentioned: {', '.join(persons)}")
+
+        # top drivers of this prediction: coefficient × scaled feature value
+        contributions = pd.Series(
+            model.coef_[0] * row_scaled[0], index=feature_cols
+        ).sort_values(key=abs, ascending=False)
+        st.markdown("**Top factors driving this prediction:**")
+        for name, value in contributions.head(5).items():
+            direction = "✅ pushes toward viral" if value > 0 else "❌ pushes against viral"
+            st.markdown(f"- `{name}` — {direction}")
 
         st.markdown("---")
         st.caption(
-            "Based on patterns from 2091 r/technology posts. "
-            "Model ROC AUC: 0.7833 — predictions are probabilistic not guaranteed."
+            f"Prediction from the Logistic Regression model trained on 2091 "
+            f"r/technology posts (test ROC AUC: {model_roc_auc:.4f}). "
+            "Viral = post score in the top 25%. Predictions are probabilistic, not guaranteed."
         )
